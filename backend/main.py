@@ -18,53 +18,63 @@ from reportlab.lib.colors import HexColor
 from reportlab.pdfgen import canvas
 from PIL import Image as PILImage
 
+# ============================================================================
+# CARGAR VARIABLES DE ENTORNO DESDE .env (SOLO EN DESARROLLO)
+# ============================================================================
+# En producción, las variables vienen del sistema (Railway/Render)
+# Solo cargar en desarrollo para no interferir con variables del sistema
+if os.path.exists(os.path.join(os.path.dirname(__file__), '.env')):
+    try:
+        from load_env import load_env_file
+        load_env_file()
+    except ImportError:
+        # Si load_env no está disponible, continuar (producción)
+        pass
+
 app = FastAPI(title="ViajeIA API")
 
-# Configurar CORS para permitir peticiones del frontend
-# Obtener origen del frontend desde variable de entorno
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
-
-# Lista de orígenes permitidos
-allowed_origins = [
-    "http://localhost:3000",
-    "http://localhost:5173",
-    FRONTEND_URL,
-]
-
-# Permitir todos los subdominios de Vercel
-# FastAPI CORS no soporta wildcards directamente, así que agregamos variaciones comunes
-if FRONTEND_URL.startswith("https://"):
-    # Si es un dominio de Vercel, agregar variaciones comunes
-    if ".vercel.app" in FRONTEND_URL:
-        # Agregar el dominio específico (ya está en allowed_origins)
-        # También permitir el dominio sin subdominio si aplica
-        allowed_origins.append(FRONTEND_URL)
-
+# Configurar CORS para permitir peticiones del frontend local
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=allowed_origins,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://localhost:5173",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Configurar la API key de Gemini
-GEMINI_API_KEY = "AIzaSyB1I8S8fk1uiyjEu5QINAr3u_UxWeXKMak"
+# ============================================================================
+# CONFIGURACIÓN DE API KEYS - SEGURIDAD
+# ============================================================================
+# IMPORTANTE: NUNCA hardcodees API keys en el código.
+# Todas las API keys deben estar en variables de entorno.
+# En desarrollo, usa un archivo .env (que está en .gitignore)
+# ============================================================================
 
-# Configurar la API key
+# Configurar la API key de Gemini (OBLIGATORIA)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+if not GEMINI_API_KEY:
+    raise ValueError(
+        "❌ ERROR: GEMINI_API_KEY no está configurada. "
+        "Configúrala como variable de entorno o en un archivo .env"
+    )
+
+# Configurar Gemini
 genai.configure(api_key=GEMINI_API_KEY)
 
 # Configurar la API key de OpenWeatherMap
-# Obtén tu API key gratuita en: https://openweathermap.org/api
-# Pega tu API key aquí o configúrala como variable de entorno
-OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY", "156d60b892f1ff6169d0ca013b499ea8")
-OPENWEATHER_BASE_URL = "http://api.openweathermap.org/data/2.5/weather"
+OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
+OPENWEATHER_BASE_URL = "https://api.openweathermap.org/data/2.5/weather"
+if not OPENWEATHER_API_KEY:
+    print("⚠️ ADVERTENCIA: OPENWEATHER_API_KEY no está configurada. La funcionalidad del clima no estará disponible.")
 
 # Configurar la API key de Unsplash
-# Obtén tu API key gratuita en: https://unsplash.com/developers
-# Pega tu API key aquí o configúrala como variable de entorno
-UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY", "gBK6oKE8NxyOyypl6KiyolaJ2zE2uY6za0hIGYL7ErY")
+UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY")
 UNSPLASH_BASE_URL = "https://api.unsplash.com/search/photos"
+if not UNSPLASH_ACCESS_KEY:
+    print("⚠️ ADVERTENCIA: UNSPLASH_ACCESS_KEY no está configurada. Las fotos no estarán disponibles.")
 
 # Inicializar el modelo de Gemini
 # Usar gemini-2.5-flash que es la versión estable disponible
@@ -144,12 +154,12 @@ def obtener_clima_ciudad(nombre_ciudad: str) -> Optional[dict]:
     """
     Obtiene el clima actual de una ciudad usando OpenWeatherMap API
     """
-    if not OPENWEATHER_API_KEY or OPENWEATHER_API_KEY == "TU_API_KEY_AQUI":
-        print(f"⚠️ OpenWeatherMap API key no configurada. Configura tu API key en main.py")
+    if not OPENWEATHER_API_KEY:
+        print(f"⚠️ OpenWeatherMap API key no configurada. La funcionalidad del clima no estará disponible.")
         return None
     
     try:
-        print(f"   🔑 Usando API key: {OPENWEATHER_API_KEY[:10]}...")
+        # No loguear información sensible de la API key
         params = {
             "q": nombre_ciudad,
             "appid": OPENWEATHER_API_KEY,
@@ -392,8 +402,8 @@ def obtener_fotos_destino(nombre_destino: str, cantidad: int = 3) -> Optional[li
     """
     Obtiene fotos hermosas de un destino usando Unsplash API
     """
-    if UNSPLASH_ACCESS_KEY == "TU_API_KEY_AQUI" or not UNSPLASH_ACCESS_KEY:
-        print("⚠️ Unsplash API key no configurada. Configura tu API key en main.py")
+    if not UNSPLASH_ACCESS_KEY:
+        print("⚠️ Unsplash API key no configurada. Las fotos no estarán disponibles.")
         return None
     
     try:
@@ -1025,6 +1035,16 @@ def descargar_pdf(solicitud: SolicitudPDF):
 
 if __name__ == "__main__":
     import uvicorn
+    # Validar que las variables críticas estén configuradas antes de iniciar
+    if not GEMINI_API_KEY:
+        print("❌ ERROR CRÍTICO: GEMINI_API_KEY no está configurada.")
+        print("   Configúrala como variable de entorno o en un archivo .env")
+        print("   Ver SECURITY.md para más información")
+        exit(1)
+    
+    print("✅ Todas las variables críticas están configuradas")
+    print("🚀 Iniciando servidor...")
+    
     # Iniciar el servidor
     # Nota: Para auto-reload, ejecuta: uvicorn main:app --reload --port 8000
     uvicorn.run(app, host="0.0.0.0", port=8000, reload=False)

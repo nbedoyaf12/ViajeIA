@@ -2,8 +2,8 @@ import { useState, useEffect } from 'react'
 import axios from 'axios'
 import './App.css'
 
-// URL de la API - usa variable de entorno en producción, localhost en desarrollo
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+// URL de la API (desarrollo local)
+const API_URL = 'http://localhost:8000'
 
 function App() {
   // Estado del formulario inicial
