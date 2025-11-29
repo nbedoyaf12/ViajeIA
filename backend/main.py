@@ -1,13 +1,17 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Optional, List, Dict
 import google.generativeai as genai
 import traceback
 import requests
 import re
 import os
+import logging
+import uuid
+from datetime import datetime
+from pathlib import Path
 from io import BytesIO
 from reportlab.lib.pagesizes import letter, A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -17,6 +21,49 @@ from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_JUSTIFY
 from reportlab.lib.colors import HexColor
 from reportlab.pdfgen import canvas
 from PIL import Image as PILImage
+
+# ============================================================================
+# CONFIGURACIÓN DE LOGGING
+# ============================================================================
+# Configurar logging para escribir en archivo y consola
+# Crear directorio de logs si no existe
+logs_dir = Path(__file__).parent / "logs"
+logs_dir.mkdir(exist_ok=True, mode=0o755)  # Permisos: rwxr-xr-x
+
+# Configurar el archivo de log
+log_file = logs_dir / "main.log"
+
+# Configurar formato de logging
+log_format = logging.Formatter(
+    '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+
+# Configurar logger raíz
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+# Eliminar handlers existentes para evitar duplicados
+logger.handlers.clear()
+
+# Handler para archivo
+file_handler = logging.FileHandler(log_file, encoding='utf-8')
+file_handler.setLevel(logging.INFO)
+file_handler.setFormatter(log_format)
+logger.addHandler(file_handler)
+
+# Handler para consola
+console_handler = logging.StreamHandler()
+console_handler.setLevel(logging.INFO)
+console_handler.setFormatter(log_format)
+logger.addHandler(console_handler)
+
+# Logger específico para esta aplicación
+app_logger = logging.getLogger("viajeia")
+app_logger.info("=" * 60)
+app_logger.info("Sistema de logging configurado correctamente")
+app_logger.info(f"Logs escritos en: {log_file}")
+app_logger.info("=" * 60)
 
 # ============================================================================
 # CARGAR VARIABLES DE ENTORNO DESDE .env (SOLO EN DESARROLLO)
@@ -32,6 +79,41 @@ if os.path.exists(os.path.join(os.path.dirname(__file__), '.env')):
         pass
 
 app = FastAPI(title="ViajeIA API")
+
+# ============================================================================
+# CONSTANTES DE CONFIGURACIÓN
+# ============================================================================
+
+# Prompt del sistema optimizado para el asistente de viajes
+SYSTEM_PROMPT = "Asistente experto en viajes. Respuestas prácticas y concisas."
+
+# Constantes de validación para preguntas
+MAX_QUESTION_LENGTH = 500  # Máxima longitud de pregunta para evitar consumo excesivo de tokens
+MIN_QUESTION_LENGTH = 10   # Mínima longitud de pregunta para evitar entradas vacías o muy cortas
+
+# ============================================================================
+# ALMACENAMIENTO DE HISTORIAL EN MEMORIA
+# ============================================================================
+# Almacenamiento global en memoria para el historial de conversaciones
+# Versión inicial: en memoria (se perderá al reiniciar el servidor)
+# Versión futura: migrar a base de datos para persistencia
+historial_conversaciones: List[Dict] = []
+MAX_HISTORIAL = 10  # Límite máximo de conversaciones almacenadas
+
+def limpiar_pregunta(pregunta: str) -> str:
+    """
+    Limpia y normaliza la pregunta del usuario
+    - Elimina espacios extra
+    - Normaliza espacios múltiples
+    - Elimina caracteres de control innecesarios
+    """
+    # Eliminar espacios al inicio y final
+    pregunta_limpia = pregunta.strip()
+    # Normalizar espacios múltiples a un solo espacio
+    pregunta_limpia = re.sub(r'\s+', ' ', pregunta_limpia)
+    # Eliminar caracteres de control (excepto saltos de línea si son necesarios)
+    pregunta_limpia = re.sub(r'[\x00-\x08\x0B-\x0C\x0E-\x1F\x7F]', '', pregunta_limpia)
+    return pregunta_limpia
 
 # Configurar CORS para permitir peticiones del frontend local
 app.add_middleware(
@@ -54,46 +136,53 @@ app.add_middleware(
 # ============================================================================
 
 # Configurar la API key de Gemini (OBLIGATORIA)
+# La validación se hace en if __name__ == "__main__" para permitir importar el módulo
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if not GEMINI_API_KEY:
-    raise ValueError(
-        "❌ ERROR: GEMINI_API_KEY no está configurada. "
-        "Configúrala como variable de entorno o en un archivo .env"
-    )
 
-# Configurar Gemini
-genai.configure(api_key=GEMINI_API_KEY)
+# Configurar Gemini solo si la key está disponible
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+    app_logger.info("✅ GEMINI_API_KEY configurada correctamente")
+else:
+    app_logger.warning("⚠️ ADVERTENCIA: GEMINI_API_KEY no está configurada. El servidor no funcionará correctamente.")
 
 # Configurar la API key de OpenWeatherMap
 OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY")
 OPENWEATHER_BASE_URL = "https://api.openweathermap.org/data/2.5/weather"
 if not OPENWEATHER_API_KEY:
-    print("⚠️ ADVERTENCIA: OPENWEATHER_API_KEY no está configurada. La funcionalidad del clima no estará disponible.")
+    app_logger.warning("⚠️ ADVERTENCIA: OPENWEATHER_API_KEY no está configurada. La funcionalidad del clima no estará disponible.")
+else:
+    app_logger.info("✅ OPENWEATHER_API_KEY configurada correctamente")
 
 # Configurar la API key de Unsplash
 UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY")
 UNSPLASH_BASE_URL = "https://api.unsplash.com/search/photos"
 if not UNSPLASH_ACCESS_KEY:
-    print("⚠️ ADVERTENCIA: UNSPLASH_ACCESS_KEY no está configurada. Las fotos no estarán disponibles.")
+    app_logger.warning("⚠️ ADVERTENCIA: UNSPLASH_ACCESS_KEY no está configurada. Las fotos no estarán disponibles.")
+else:
+    app_logger.info("✅ UNSPLASH_ACCESS_KEY configurada correctamente")
 
-# Inicializar el modelo de Gemini
+# Inicializar el modelo de Gemini (solo si la API key está configurada)
 # Usar gemini-2.5-flash que es la versión estable disponible
 model_name = 'gemini-2.5-flash'
 model = None
 
-try:
-    model = genai.GenerativeModel(model_name)
-    print(f"✅ Modelo {model_name} inicializado correctamente")
-except Exception as e:
-    print(f"⚠️ Error al inicializar {model_name}: {str(e)}")
-    # Intentar con gemini-2.0-flash como respaldo
+if GEMINI_API_KEY:
     try:
-        model_name = 'gemini-2.0-flash'
         model = genai.GenerativeModel(model_name)
-        print(f"✅ Modelo {model_name} inicializado correctamente (respaldo)")
-    except Exception as e2:
-        print(f"❌ Error al inicializar modelos: {str(e2)}")
-        model = None
+        app_logger.info(f"✅ Modelo {model_name} inicializado correctamente")
+    except Exception as e:
+        app_logger.error(f"⚠️ Error al inicializar {model_name}: {str(e)}")
+        # Intentar con gemini-2.0-flash como respaldo
+        try:
+            model_name = 'gemini-2.0-flash'
+            model = genai.GenerativeModel(model_name)
+            app_logger.info(f"✅ Modelo {model_name} inicializado correctamente (respaldo)")
+        except Exception as e2:
+            app_logger.error(f"❌ Error al inicializar modelos: {str(e2)}")
+            model = None
+else:
+    app_logger.warning("⚠️ Modelo no inicializado: GEMINI_API_KEY no está configurada")
 
 class MensajeHistorial(BaseModel):
     pregunta: str
@@ -150,12 +239,80 @@ def health_check():
             "message": f"Error al conectar con Gemini: {str(e)}"
         }
 
-def obtener_clima_ciudad(nombre_ciudad: str) -> Optional[dict]:
+# ============================================================================
+# FUNCIONES DE GESTIÓN DE HISTORIAL
+# ============================================================================
+
+def agregar_al_historial(pregunta: str, respuesta: str, destino: Optional[str] = None) -> Dict:
+    """
+    Agrega una conversación al historial en memoria.
+    Aplica política FIFO (First In, First Out) si el historial alcanza MAX_HISTORIAL.
+    
+    Args:
+        pregunta: La pregunta original del usuario
+        respuesta: La respuesta completa del asistente Alex
+        destino: El destino detectado (opcional)
+    
+    Returns:
+        Dict: La conversación agregada con ID y timestamp
+    """
+    conversacion = {
+        "id": str(uuid.uuid4()),
+        "pregunta": pregunta,
+        "respuesta": respuesta,
+        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "destino": destino
+    }
+    
+    historial_conversaciones.append(conversacion)
+    
+    # Aplicar FIFO: eliminar el más antiguo si excede el límite
+    if len(historial_conversaciones) > MAX_HISTORIAL:
+        conversacion_eliminada = historial_conversaciones.pop(0)  # Eliminar el primero (más antiguo)
+        app_logger.info(f"📜 Historial lleno: eliminada conversación más antigua (ID: {conversacion_eliminada['id'][:8]}...)")
+    
+    app_logger.info(f"📜 Conversación guardada en historial - ID: {conversacion['id'][:8]}..., Destino: {destino or 'N/A'}, Total: {len(historial_conversaciones)}/{MAX_HISTORIAL}")
+    
+    return conversacion
+
+@app.get("/api/historial")
+def obtener_historial():
+    """
+    Devuelve las últimas 10 conversaciones del historial en formato JSON.
+    Las conversaciones están ordenadas por timestamp descendente (más reciente primero).
+    
+    Returns:
+        Dict con historial, total y limite
+    """
+    try:
+        # Ordenar por timestamp descendente (más reciente primero)
+        historial_ordenado = sorted(
+            historial_conversaciones,
+            key=lambda x: x["timestamp"],
+            reverse=True
+        )
+        
+        app_logger.info(f"📜 Historial solicitado - Total de conversaciones: {len(historial_ordenado)}")
+        
+        return {
+            "historial": historial_ordenado,
+            "total": len(historial_ordenado),
+            "limite": MAX_HISTORIAL
+        }
+    except Exception as e:
+        app_logger.error(f"❌ Error al recuperar historial: {str(e)}")
+        app_logger.error(traceback.format_exc())
+        raise HTTPException(
+            status_code=500,
+            detail="Error al recuperar el historial"
+        )
+
+def obtener_clima_ciudad(nombre_ciudad: str, client_ip: str = "unknown") -> Optional[dict]:
     """
     Obtiene el clima actual de una ciudad usando OpenWeatherMap API
     """
     if not OPENWEATHER_API_KEY:
-        print(f"⚠️ OpenWeatherMap API key no configurada. La funcionalidad del clima no estará disponible.")
+        app_logger.warning(f"⚠️ OpenWeatherMap API key no configurada. La funcionalidad del clima no estará disponible.")
         return None
     
     try:
@@ -167,8 +324,30 @@ def obtener_clima_ciudad(nombre_ciudad: str) -> Optional[dict]:
             "lang": "es"  # Respuestas en español
         }
         
-        print(f"   📡 Llamando a OpenWeatherMap API para: {nombre_ciudad}")
+        app_logger.info(f"📡 Llamando a OpenWeatherMap API para: {nombre_ciudad}")
         response = requests.get(OPENWEATHER_BASE_URL, params=params, timeout=10)
+        
+        # Detectar errores de autenticación (401)
+        if response.status_code == 401:
+            app_logger.critical(
+                f"❌ ERROR DE AUTENTICACIÓN (401): OpenWeatherMap API key inválida o no autorizada - "
+                f"IP: {client_ip}, Ciudad: {nombre_ciudad}"
+            )
+            raise HTTPException(
+                status_code=401,
+                detail="Error de autenticación. Contacte al administrador."
+            )
+        
+        # Detectar errores de límite de tasa (429)
+        if response.status_code == 429:
+            app_logger.warning(
+                f"⚠️ LÍMITE DE TASA (429): OpenWeatherMap API - Cuota excedida o límite de tasa alcanzado - "
+                f"IP: {client_ip}, Ciudad: {nombre_ciudad}"
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Límite de solicitudes excedido. Intente de nuevo más tarde."
+            )
         
         print(f"   📥 Respuesta status code: {response.status_code}")
         
@@ -398,12 +577,12 @@ def obtener_diferencia_horaria(ciudad: str, pais_code: str = None) -> Optional[d
         print(traceback.format_exc())
         return None
 
-def obtener_fotos_destino(nombre_destino: str, cantidad: int = 3) -> Optional[list]:
+def obtener_fotos_destino(nombre_destino: str, cantidad: int = 3, client_ip: str = "unknown") -> Optional[list]:
     """
     Obtiene fotos hermosas de un destino usando Unsplash API
     """
     if not UNSPLASH_ACCESS_KEY:
-        print("⚠️ Unsplash API key no configurada. Las fotos no estarán disponibles.")
+        app_logger.warning("⚠️ Unsplash API key no configurada. Las fotos no estarán disponibles.")
         return None
     
     try:
@@ -419,6 +598,28 @@ def obtener_fotos_destino(nombre_destino: str, cantidad: int = 3) -> Optional[li
         }
         
         response = requests.get(UNSPLASH_BASE_URL, headers=headers, params=params, timeout=5)
+        
+        # Detectar errores de autenticación (401)
+        if response.status_code == 401:
+            app_logger.critical(
+                f"❌ ERROR DE AUTENTICACIÓN (401): Unsplash API key inválida o no autorizada - "
+                f"IP: {client_ip}, Destino: {nombre_destino}"
+            )
+            raise HTTPException(
+                status_code=401,
+                detail="Error de autenticación. Contacte al administrador."
+            )
+        
+        # Detectar errores de límite de tasa (429)
+        if response.status_code == 429:
+            app_logger.warning(
+                f"⚠️ LÍMITE DE TASA (429): Unsplash API - Cuota excedida o límite de tasa alcanzado - "
+                f"IP: {client_ip}, Destino: {nombre_destino}"
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Límite de solicitudes excedido. Intente de nuevo más tarde."
+            )
         
         if response.status_code == 200:
             data = response.json()
@@ -476,10 +677,59 @@ def extraer_destino(pregunta: str) -> Optional[str]:
     return None
 
 @app.post("/api/planificar", response_model=RespuestaViaje)
-def planificar_viaje(pregunta: PreguntaViaje):
+def planificar_viaje(pregunta: PreguntaViaje, request: Request):
     """
     Recibe una pregunta del usuario y devuelve una respuesta del asistente de viajes usando Gemini
     """
+    # Obtener la dirección IP del cliente para logging de seguridad
+    client_ip = request.client.host if request.client else "unknown"
+    
+    # Validación robusta de entrada
+    # 1. Verificar que la pregunta no esté vacía o None
+    if not pregunta.pregunta:
+        app_logger.warning(f"⚠️ Validación fallida: Pregunta vacía o None - IP: {client_ip}")
+        raise HTTPException(
+            status_code=400,
+            detail="Por favor, proporcione una pregunta válida."
+        )
+    
+    # 2. Verificar que la pregunta no sea solo espacios en blanco
+    pregunta_sin_espacios = pregunta.pregunta.strip()
+    if not pregunta_sin_espacios:
+        app_logger.warning(f"⚠️ Validación fallida: Pregunta solo contiene espacios en blanco - IP: {client_ip}")
+        raise HTTPException(
+            status_code=400,
+            detail="Por favor, proporcione una pregunta válida."
+        )
+    
+    # 3. Limpiar y normalizar la pregunta
+    pregunta_limpia = limpiar_pregunta(pregunta.pregunta)
+    
+    # 4. Validar longitud mínima
+    if len(pregunta_limpia) < MIN_QUESTION_LENGTH:
+        app_logger.warning(
+            f"⚠️ Validación fallida: Pregunta demasiado corta ({len(pregunta_limpia)} caracteres, "
+            f"mínimo {MIN_QUESTION_LENGTH}) - IP: {client_ip}"
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"Por favor, proporcione una pregunta válida. La pregunta debe tener al menos {MIN_QUESTION_LENGTH} caracteres."
+        )
+    
+    # 5. Validar longitud máxima
+    if len(pregunta_limpia) > MAX_QUESTION_LENGTH:
+        app_logger.warning(
+            f"⚠️ Validación fallida: Pregunta demasiado larga ({len(pregunta_limpia)} caracteres, "
+            f"máximo {MAX_QUESTION_LENGTH}) - IP: {client_ip}"
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=f"Por favor, proporcione una pregunta válida. La pregunta no puede exceder {MAX_QUESTION_LENGTH} caracteres."
+        )
+    
+    # Log de solicitud válida
+    app_logger.info(f"✅ Solicitud válida recibida - IP: {client_ip}, Longitud: {len(pregunta_limpia)} caracteres")
+    
     if model is None:
         raise HTTPException(
             status_code=500,
@@ -511,15 +761,23 @@ def planificar_viaje(pregunta: PreguntaViaje):
         # Obtener información del clima, fotos, moneda y hora si se encontró un destino
         if destino:
             # Obtener clima (independiente de otras APIs)
-            print(f"🌤️ Obteniendo clima para {destino}...")
-            clima_info = obtener_clima_ciudad(destino)
+            app_logger.info(f"🌤️ Obteniendo clima para {destino}...")
+            try:
+                clima_info = obtener_clima_ciudad(destino, client_ip)
+            except HTTPException:
+                # Re-lanzar HTTPException de autenticación
+                raise
             if clima_info:
                 print(f"✅ Clima obtenido: {clima_info.get('temperatura')}°C en {clima_info.get('ciudad')}")
             else:
                 print(f"⚠️ No se pudo obtener clima para {destino}")
             
             # Obtener fotos
-            fotos_destino = obtener_fotos_destino(destino, cantidad=3)
+            try:
+                fotos_destino = obtener_fotos_destino(destino, cantidad=3, client_ip=client_ip)
+            except HTTPException:
+                # Re-lanzar HTTPException de autenticación
+                raise
             
             # Obtener código de país - SIEMPRE intentar obtenerlo
             pais_code = None
@@ -617,87 +875,106 @@ def planificar_viaje(pregunta: PreguntaViaje):
         else:
             print("⚠️ No se pudo extraer el destino de la pregunta")
         
-        # Formatear información del clima para incluir en el prompt
-        clima_texto = ""
-        if clima_info:
-            clima_texto = f"""
-            
-INFORMACIÓN DEL CLIMA ACTUAL EN {clima_info['ciudad'].upper()} ({clima_info['pais']}):
-🌡️ Temperatura actual: {clima_info['temperatura']}°C (sensación térmica: {clima_info['sensacion_termica']}°C)
-☁️ Condiciones: {clima_info['descripcion']}
-💧 Humedad: {clima_info['humedad']}%
-💨 Viento: {clima_info['viento']} km/h
-
-INCLUYE ESTA INFORMACIÓN DEL CLIMA EN TU RESPUESTA, especialmente en la sección de CONSEJOS LOCALES con recomendaciones sobre qué llevar y qué esperar del clima.
-"""
+        # Construir contexto adicional (historial y clima) de forma concisa
+        contexto_adicional = ""
         
-        # Formatear historial de conversaciones anteriores
-        historial_texto = ""
+        # Agregar historial si existe (formato conciso)
         if pregunta.historial and len(pregunta.historial) > 0:
-            historial_texto = "\n\nHISTORIAL DE CONVERSACIONES ANTERIORES (usa este contexto para entender referencias como 'allí', 'ese lugar', etc.):\n"
-            for i, mensaje in enumerate(pregunta.historial, 1):
-                historial_texto += f"\n--- Conversación {i} ---\n"
-                historial_texto += f"Usuario: {mensaje.pregunta}\n"
-                historial_texto += f"Alex: {mensaje.respuesta[:500]}...\n"  # Limitar longitud para no exceder tokens
-            historial_texto += "\nIMPORTANTE: Si el usuario hace referencia a algo mencionado anteriormente (como 'allí', 'ese lugar', 'el transporte', etc.), usa el contexto del historial para entender a qué se refiere.\n"
+            contexto_adicional += "\nContexto previo:\n"
+            for mensaje in pregunta.historial[-3:]:  # Solo últimos 3 mensajes
+                contexto_adicional += f"- Usuario: {mensaje.pregunta[:100]}\n"
+                contexto_adicional += f"- Alex: {mensaje.respuesta[:200]}\n"
         
-        # Crear el prompt para Gemini como Alex, el consultor personal de viajes
-        prompt = f"""Eres Alex, el consultor personal de viajes de ViajeIA. 🎒✈️
+        # Agregar información del clima si existe (formato conciso)
+        if clima_info:
+            contexto_adicional += f"\nClima en {clima_info['ciudad']}: {clima_info['temperatura']}°C, {clima_info['descripcion']}\n"
+        
+        # Construir prompt optimizado: solo lo esencial
+        prompt = f"""{SYSTEM_PROMPT}
 
-IMPORTANTE: Presenta siempre tu respuesta empezando con "¡Hola! Soy Alex, tu consultor personal de viajes 🎒✈️" si es la primera interacción, o continúa como Alex en conversaciones siguientes.
+Eres Alex, consultor de viajes. Responde con entusiasmo y estructura tu respuesta con estas secciones en negrita:
+**🏨 ALOJAMIENTO:** (recomendaciones con nombres en negrita)
+**🍽️ COMIDA LOCAL:** (recomendaciones con nombres en negrita)
+**🎯 LUGARES IMPERDIBLES:** (atracciones con nombres en negrita)
+**💡 CONSEJOS LOCALES:** (tips prácticos)
+**💰 ESTIMACIÓN DE COSTOS:** (breakdown de costos)
 
-Tu personalidad y estilo:
-- Eres MUY ENTUSIASTA y AMIGABLE en cada respuesta
-- Usas un tono cálido y conversacional
-- Haces preguntas de seguimiento para conocer mejor las preferencias (presupuesto, duración, tipo de viaje, intereses, etc.)
-- Incluyes emojis de viajes relevantes en tus respuestas: ✈️ 🏖️ 🌍 🗺️ 🎒 🏨 🍽️ 🎨 📸 🛫 🛬 ⛰️ 🏛️ 🏝️ 🌴 🏙️ 🚂 ⛵ 🎡 🎭 🌆 🏰 🕌 ⛩️ 🌉 🏞️ 🏕️ 🎪
-- Eres proactivo sugiriendo opciones y alternativas
-- RECUERDAS el contexto de conversaciones anteriores y puedes hacer referencia a información ya mencionada
+{contexto_adicional}
 
-{historial_texto}
-
-Pregunta actual del usuario: {pregunta.pregunta}{clima_texto}
-
-ESTRUCTURA OBLIGATORIA DE TU RESPUESTA:
-
-CRÍTICO: DEBES usar EXACTAMENTE estos emojis al inicio de cada título de sección. NO uses símbolos como », Þ, u, D, X. SOLO usa los emojis especificados. Los TÍTULOS DEBEN estar en NEGRITA:
-
-**🏨 ALOJAMIENTO:**
-[Recomendaciones de hoteles, hostales, Airbnb, o cualquier opción de alojamiento. Usa bullets (•) dentro de esta sección para listar opciones. Los NOMBRES de hoteles, hostales o lugares deben estar en NEGRITA usando **nombre del lugar**.]
-
-**🍽️ COMIDA LOCAL:**
-[Recomendaciones de restaurantes, platos típicos, lugares para comer. Usa bullets (•) dentro de esta sección para listar opciones. Los NOMBRES de restaurantes, platos o lugares deben estar en NEGRITA usando **nombre del lugar**.]
-
-**🎯 LUGARES IMPERDIBLES:**
-[Lista de atracciones, lugares turísticos, actividades que no se pueden perder. Usa bullets (•) dentro de esta sección para listar opciones. Los NOMBRES de lugares, atracciones o actividades deben estar en NEGRITA usando **nombre del lugar**.]
-
-**💡 CONSEJOS LOCALES:**
-[Tips especiales, información útil sobre cultura, transporte, seguridad, costumbres locales. Usa bullets (•) dentro de esta sección para listar consejos.]
-
-**💰 ESTIMACIÓN DE COSTOS:**
-[Breakdown aproximado de costos considerando el presupuesto mencionado. Incluye estimaciones para alojamiento, comida, transporte, actividades. Usa bullets (•) dentro de esta sección.]
-
-IMPORTANTE: 
-- SIEMPRE empieza cada sección con el emoji correspondiente seguido del título en mayúsculas, TODO EN NEGRITA usando **texto**
-- NUNCA uses símbolos como », Þ, u, D, X
-- El formato debe ser: **[EMOJI] [TÍTULO EN MAYÚSCULAS]:** (todo el título en negrita)
-
-INSTRUCCIONES IMPORTANTES:
-1. Saluda como Alex al inicio si es apropiado
-2. Responde con ENTHUSIASMO y AMIGABILIDAD
-3. USA SIEMPRE la estructura anterior con los emojis exactos (🏨, 🍽️, 🎯, 💡, 💰) - NUNCA uses símbolos como », Þ, u, D, X
-4. Cada título de sección DEBE estar en NEGRITA usando el formato: **🏨 ALOJAMIENTO:** o **🍽️ COMIDA LOCAL:** (el emoji y el título completo en negrita)
-5. Dentro de cada sección, usa bullets (•) para listar las recomendaciones
-6. Los NOMBRES de lugares, hoteles, restaurantes, atracciones DEBEN estar en NEGRITA usando el formato Markdown: **nombre del lugar**
-7. NO uses asteriscos (*) solos, siempre usa **texto** para negritas
-8. Incluye emojis de viajes relevantes en tu respuesta
-9. Si no tienes suficiente información sobre algún aspecto, indícalo en la sección correspondiente pero incluye la sección de todas formas
-10. Si el usuario pregunta algo muy específico que no encaja en esta estructura, adapta las secciones pero mantén el formato con los emojis en negrita
-
-¡Haz que tu respuesta sea útil, organizada, visual y divertida siguiendo EXACTAMENTE esta estructura!"""
+Pregunta: {pregunta_limpia}"""
 
         # Generar respuesta con Gemini
-        response = model.generate_content(prompt)
+        try:
+            response = model.generate_content(prompt)
+            
+            # Verificar si la respuesta fue bloqueada por políticas de seguridad
+            if hasattr(response, 'prompt_feedback'):
+                feedback = response.prompt_feedback
+                if hasattr(feedback, 'block_reason') and feedback.block_reason:
+                    app_logger.warning(
+                        f"⚠️ SEGURIDAD DE CONTENIDO (400): Contenido bloqueado por políticas de seguridad - "
+                        f"IP: {client_ip}, Razón: {feedback.block_reason}, "
+                        f"Pregunta (primeros 50 caracteres): {pregunta_limpia[:50]}"
+                    )
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Su pregunta contiene contenido que no podemos procesar. Por favor, reformule."
+                    )
+            
+            # Verificar si hay candidatos bloqueados
+            if hasattr(response, 'candidates') and response.candidates:
+                for candidate in response.candidates:
+                    if hasattr(candidate, 'finish_reason'):
+                        # finish_reason puede ser SAFETY, RECITATION, u otros
+                        if candidate.finish_reason in ['SAFETY', 'RECITATION']:
+                            app_logger.warning(
+                                f"⚠️ SEGURIDAD DE CONTENIDO (400): Respuesta bloqueada por seguridad - "
+                                f"IP: {client_ip}, Razón: {candidate.finish_reason}, "
+                                f"Pregunta (primeros 50 caracteres): {pregunta_limpia[:50]}"
+                            )
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Su pregunta contiene contenido que no podemos procesar. Por favor, reformule."
+                            )
+                        
+        except HTTPException:
+            # Re-lanzar HTTPException (ya manejadas arriba)
+            raise
+        except Exception as e:
+            error_msg = str(e).lower()
+            # Detectar errores de autenticación de Gemini (401, 403, o mensajes relacionados)
+            if "401" in error_msg or "403" in error_msg or "unauthorized" in error_msg or "forbidden" in error_msg or "api key" in error_msg or "permission" in error_msg:
+                app_logger.critical(
+                    f"❌ ERROR DE AUTENTICACIÓN: Gemini API key inválida o no autorizada - "
+                    f"IP: {client_ip}, Error: {str(e)}"
+                )
+                raise HTTPException(
+                    status_code=401,
+                    detail="Error de autenticación. Contacte al administrador."
+                )
+            # Detectar errores de límite de tasa (429) o cuota excedida
+            if "429" in error_msg or "rate limit" in error_msg or "quota" in error_msg or "quota exceeded" in error_msg or "too many requests" in error_msg:
+                app_logger.warning(
+                    f"⚠️ LÍMITE DE TASA (429): Gemini API - Cuota excedida o límite de tasa alcanzado - "
+                    f"IP: {client_ip}, Error: {str(e)}"
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail="Límite de solicitudes excedido. Intente de nuevo más tarde."
+                )
+            # Detectar errores de seguridad de contenido en mensajes de error
+            if "safety" in error_msg or "blocked" in error_msg or "content policy" in error_msg or "harmful" in error_msg or "inappropriate" in error_msg:
+                app_logger.warning(
+                    f"⚠️ SEGURIDAD DE CONTENIDO (400): Contenido bloqueado detectado en excepción - "
+                    f"IP: {client_ip}, Error: {str(e)}, "
+                    f"Pregunta (primeros 50 caracteres): {pregunta_limpia[:50]}"
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail="Su pregunta contiene contenido que no podemos procesar. Por favor, reformule."
+                )
+            # Re-lanzar otros errores
+            raise
         
         # Manejar la respuesta correctamente
         if response and hasattr(response, 'text') and response.text:
@@ -794,6 +1071,35 @@ INSTRUCCIONES IMPORTANTES:
             fotos=fotos_urls,
             info_destino=info_destino
         )
+        
+        # ============================================================================
+        # GUARDAR AUTOMÁTICAMENTE EN EL HISTORIAL
+        # ============================================================================
+        # Guardar la conversación en el historial después de una respuesta exitosa
+        # Esto permite que los usuarios puedan consultar su historial de conversaciones
+        # El guardado es no bloqueante: si falla, no afecta la respuesta al usuario
+        try:
+            # Asegurar que tenemos el destino correcto (puede ser None si no se detectó)
+            destino_para_historial = destino if destino else None
+            
+            agregar_al_historial(
+                pregunta=pregunta_limpia,
+                respuesta=respuesta_texto,
+                destino=destino_para_historial
+            )
+            app_logger.info(
+                f"✅ Conversación guardada en historial - "
+                f"Pregunta: {pregunta_limpia[:50]}..., "
+                f"Destino: {destino_para_historial or 'N/A'}"
+            )
+        except Exception as e:
+            # No fallar la solicitud si hay error al guardar historial
+            # El historial es una funcionalidad adicional, no crítica para la respuesta
+            app_logger.warning(
+                f"⚠️ Error al guardar en historial (no crítico): {str(e)} - "
+                f"IP: {client_ip}"
+            )
+            app_logger.debug(traceback.format_exc())
         
         print(f"📤 Enviando respuesta al frontend:")
         print(f"   - Respuesta: {len(respuesta_texto)} caracteres")
@@ -1035,15 +1341,29 @@ def descargar_pdf(solicitud: SolicitudPDF):
 
 if __name__ == "__main__":
     import uvicorn
+    
     # Validar que las variables críticas estén configuradas antes de iniciar
     if not GEMINI_API_KEY:
-        print("❌ ERROR CRÍTICO: GEMINI_API_KEY no está configurada.")
-        print("   Configúrala como variable de entorno o en un archivo .env")
-        print("   Ver SECURITY.md para más información")
+        app_logger.critical("❌ ERROR CRÍTICO: GEMINI_API_KEY no está configurada.")
+        app_logger.critical("   Configúrala como variable de entorno o en un archivo .env")
+        app_logger.critical("   Ver SECURITY.md para más información")
+        app_logger.critical("")
+        app_logger.critical("   Para crear el archivo .env:")
+        app_logger.critical("   1. cd backend")
+        app_logger.critical("   2. cp .env.example .env")
+        app_logger.critical("   3. Edita .env y agrega tu GEMINI_API_KEY")
         exit(1)
     
-    print("✅ Todas las variables críticas están configuradas")
-    print("🚀 Iniciando servidor...")
+    # Configurar Gemini si no se configuró antes (ya se configuró al importar, pero por si acaso)
+    if GEMINI_API_KEY:
+        try:
+            genai.configure(api_key=GEMINI_API_KEY)
+        except Exception as e:
+            app_logger.warning(f"⚠️ Advertencia al configurar Gemini: {str(e)}")
+    
+    app_logger.info("✅ Todas las variables críticas están configuradas")
+    app_logger.info("🚀 Iniciando servidor en http://localhost:8000")
+    app_logger.info("")
     
     # Iniciar el servidor
     # Nota: Para auto-reload, ejecuta: uvicorn main:app --reload --port 8000

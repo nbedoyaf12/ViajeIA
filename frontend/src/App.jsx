@@ -22,7 +22,13 @@ function App() {
   const [fotosDestino, setFotosDestino] = useState([]) // Fotos del destino para el PDF
   const [infoDestino, setInfoDestino] = useState(null)
   const [cargando, setCargando] = useState(false)
-  const [historial, setHistorial] = useState([]) // Historial de conversaciones
+  const [historial, setHistorial] = useState([]) // Historial de conversaciones local
+  
+  // Estado para el historial del servidor
+  const [historialServidor, setHistorialServidor] = useState([])
+  const [mostrarHistorial, setMostrarHistorial] = useState(false)
+  const [cargandoHistorial, setCargandoHistorial] = useState(false)
+  const [conversacionesExpandidas, setConversacionesExpandidas] = useState({})
   
   // Estado para destinos guardados/favoritos
   const [destinosGuardados, setDestinosGuardados] = useState([])
@@ -259,6 +265,66 @@ function App() {
     }
   }
   
+  // Función para cargar el historial desde el servidor
+  const cargarHistorialServidor = async () => {
+    setCargandoHistorial(true)
+    try {
+      const response = await axios.get(`${API_URL}/api/historial`)
+      setHistorialServidor(response.data.historial || [])
+      console.log('📜 Historial cargado:', response.data)
+    } catch (error) {
+      console.error('Error al cargar historial:', error)
+      alert('Error al cargar el historial. Por favor, intenta de nuevo.')
+    } finally {
+      setCargandoHistorial(false)
+    }
+  }
+
+  // Función para toggle del historial
+  const toggleHistorial = () => {
+    if (!mostrarHistorial) {
+      cargarHistorialServidor()
+    }
+    setMostrarHistorial(!mostrarHistorial)
+  }
+
+  // Función para expandir/colapsar conversación
+  const toggleExpandirConversacion = (id) => {
+    setConversacionesExpandidas(prev => ({
+      ...prev,
+      [id]: !prev[id]
+    }))
+  }
+
+  // Función para copiar respuesta al portapapeles
+  const copiarRespuesta = async (respuesta) => {
+    try {
+      await navigator.clipboard.writeText(respuesta)
+      // Mostrar notificación temporal (puedes mejorar esto con un toast)
+      alert('✅ Respuesta copiada al portapapeles')
+    } catch (error) {
+      console.error('Error al copiar:', error)
+      alert('Error al copiar la respuesta')
+    }
+  }
+
+  // Función para formatear fecha
+  const formatearFecha = (timestamp) => {
+    try {
+      const fecha = new Date(timestamp)
+      return fecha.toLocaleDateString('es-ES', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit'
+      })
+    } catch (error) {
+      console.error('Error al formatear fecha:', error)
+      return timestamp
+    }
+  }
+
   const handleDescargarPDF = async () => {
     if (historial.length === 0) {
       alert('No hay conversaciones para generar el PDF. Haz algunas preguntas primero.')
@@ -750,6 +816,100 @@ function App() {
                   {cargando ? 'Planificando...' : 'Planificar mi viaje'}
                 </button>
               </form>
+
+              {/* Botón Ver Historial */}
+              <div style={{ marginTop: '20px', textAlign: 'center' }}>
+                <button
+                  className="button button-secondary"
+                  onClick={toggleHistorial}
+                  disabled={cargandoHistorial}
+                  style={{
+                    background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+                    opacity: historialServidor.length === 0 && !mostrarHistorial ? 0.5 : 1,
+                    cursor: historialServidor.length === 0 && !mostrarHistorial ? 'not-allowed' : 'pointer'
+                  }}
+                >
+                  {cargandoHistorial ? 'Cargando...' : mostrarHistorial ? '📜 Ocultar Historial' : '📜 Ver Historial'}
+                </button>
+              </div>
+
+              {/* Sección de Historial */}
+              {mostrarHistorial && (
+                <div className="historial-servidor-container">
+                  <h3 className="historial-servidor-titulo">📜 Historial de Conversaciones</h3>
+                  
+                  {cargandoHistorial ? (
+                    <div className="historial-servidor-cargando">
+                      <p>Cargando historial...</p>
+                    </div>
+                  ) : historialServidor.length === 0 ? (
+                    <div className="historial-servidor-vacio">
+                      <p>No hay conversaciones guardadas</p>
+                      <p style={{ fontSize: '0.9rem', color: '#666', marginTop: '10px' }}>
+                        Realiza tu primera consulta para comenzar a construir tu historial
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="historial-servidor-lista">
+                      {historialServidor.map((conv) => {
+                        const estaExpandida = conversacionesExpandidas[conv.id] || false
+                        const preguntaTruncada = conv.pregunta.length > 100 
+                          ? conv.pregunta.substring(0, 100) + '...' 
+                          : conv.pregunta
+                        const respuestaTruncada = conv.respuesta.length > 200 
+                          ? conv.respuesta.substring(0, 200) + '...' 
+                          : conv.respuesta
+                        
+                        return (
+                          <div key={conv.id} className="conversacion-card">
+                            <div className="conversacion-header">
+                              <span className="conversacion-destino">
+                                📍 {conv.destino || 'Consulta general'}
+                              </span>
+                              <span className="conversacion-timestamp">
+                                {formatearFecha(conv.timestamp)}
+                              </span>
+                            </div>
+                            
+                            <div className="conversacion-content">
+                              <div className="conversacion-pregunta">
+                                <strong>P:</strong> {estaExpandida ? conv.pregunta : preguntaTruncada}
+                              </div>
+                              
+                              <div className="conversacion-respuesta">
+                                <strong>R:</strong>
+                                <div 
+                                  className="conversacion-respuesta-texto"
+                                  dangerouslySetInnerHTML={{
+                                    __html: (estaExpandida ? conv.respuesta : respuestaTruncada)
+                                      .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+                                      .replace(/\n/g, '<br />')
+                                  }}
+                                />
+                              </div>
+                            </div>
+                            
+                            <div className="conversacion-actions">
+                              <button
+                                className="button-link button-small"
+                                onClick={() => toggleExpandirConversacion(conv.id)}
+                              >
+                                {estaExpandida ? 'Ver menos' : 'Ver más'}
+                              </button>
+                              <button
+                                className="button-link button-small"
+                                onClick={() => copiarRespuesta(conv.respuesta)}
+                              >
+                                📋 Copiar
+                              </button>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {respuesta && (
                 <div className="respuesta-container">

@@ -24,6 +24,10 @@ dist/
 build/
 *.log
 
+# Logs directory (mantener estructura pero ignorar contenido)
+backend/logs/
+!backend/logs/.gitkeep
+
 # IDE
 .vscode/
 .idea/
